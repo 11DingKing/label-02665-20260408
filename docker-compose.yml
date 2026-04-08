@@ -1,0 +1,16 @@
+services:
+  bid-analyzer:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: bid-analyzer
+    ports:
+      - "8082:8000"
+    volumes:
+      - ./backend/documents:/app/documents
+      - ./backend/output:/app/output
+      - ./backend/logs:/app/logs
+    environment:
+      - LOG_LEVEL=INFO
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+    restart: unless-stopped

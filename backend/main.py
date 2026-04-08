@@ -110,33 +110,15 @@ def _llm_analyze_chunk(analyzer, chunk, analysis_type: str):
     return analyzer.analyze_chunk(chunk, analysis_type)
 
 
-def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "both") -> None:
-    """执行标书分析主流程
-
-    性能优化策略（针对 300+ 页大型 PDF）：
-    - PDF 解析：流式逐页处理，避免一次性加载全部页面到内存
-    - OCR 识别：多线程并发处理（默认 4 线程），显著提升扫描页处理速度
-    - LLM 分析：并发请求（默认 3 线程），平衡速度与限流风险
-    - 内存管理：及时释放 PDF 页面对象和图片数据
+def _parse_pdf(pdf_path: str):
+    """解析 PDF 文件
 
     Args:
         pdf_path: PDF 文件路径
-        skip_ocr: 是否跳过 OCR
-        output_format: 输出格式 (json/markdown/both)
+
+    Returns:
+        PDF 文档对象
     """
-    settings = get_settings()
-    start_time = time.time()
-    ocr_workers = settings.ocr_workers
-    llm_workers = settings.llm_workers
-
-    console.print(Panel(
-        f"[cyan]标书分析系统 v{settings.app_version}[/cyan]\n"
-        f"文件: {pdf_path}",
-        title="开始分析",
-    ))
-
-    # Step 1: PDF 解析
-    console.print("\n[bold]Step 1/4: PDF 解析[/bold]")
     from pdf_parsing import PDFParser
     parser = PDFParser()
     pdf_doc = parser.parse(pdf_path)
@@ -145,12 +127,25 @@ def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "bot
     console.print(f"  文件大小: {pdf_doc.file_size_mb:.1f} MB")
     console.print(f"  需要 OCR 的页数: {len(pdf_doc.ocr_needed_pages)}")
 
-    # Step 2: OCR 处理（多线程并发）
+    return pdf_doc
+
+
+def _process_ocr(pdf_doc, pdf_path: str, skip_ocr: bool, max_workers: int):
+    """处理 OCR 识别
+
+    Args:
+        pdf_doc: PDF 文档对象
+        pdf_path: PDF 文件路径
+        skip_ocr: 是否跳过 OCR
+        max_workers: 最大线程数
+    """
     ocr_pages = pdf_doc.ocr_needed_pages
     if ocr_pages and not skip_ocr:
-        console.print(f"\n[bold]Step 2/4: OCR 识别[/bold] ({len(ocr_pages)} 页, {ocr_workers} 线程并发)")
+        console.print(f"\n[bold]Step 2/4: OCR 识别[/bold] ({len(ocr_pages)} 页, {max_workers} 线程并发)")
         try:
+            from pdf_parsing import PDFParser
             from ocr_processing import OCRProcessor
+            parser = PDFParser()
             ocr = OCRProcessor()
             with Progress(
                 SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
@@ -158,7 +153,7 @@ def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "bot
             ) as progress:
                 task = progress.add_task("OCR 识别中...", total=len(ocr_pages))
                 # 使用线程池并发处理 OCR
-                with ThreadPoolExecutor(max_workers=ocr_workers) as executor:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = {
                         executor.submit(_ocr_single_page, parser, ocr, pdf_path, pn): pn
                         for pn in ocr_pages
@@ -175,8 +170,18 @@ def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "bot
     else:
         console.print("\n[bold]Step 2/4: OCR 识别[/bold] [dim]跳过[/dim]")
 
-    # Step 3: 文本分割与 LLM 分析（并发请求）
-    console.print("\n[bold]Step 3/4: 文本分析[/bold]")
+
+def _analyze_with_llm(pdf_doc, pdf_path: str, max_workers: int):
+    """使用 LLM 分析文本
+
+    Args:
+        pdf_doc: PDF 文档对象
+        pdf_path: PDF 文件路径
+        max_workers: 最大线程数
+
+    Returns:
+        (summary_results, requirement_results, criteria_results) 元组
+    """
     from text_analysis import TextSplitter, TextAnalyzer
     from api_integration import DeepSeekClient
 
@@ -198,23 +203,50 @@ def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "bot
         analyzer = TextAnalyzer(client)
         summary_chunks = chunks[:3] if len(chunks) > 3 else chunks
 
-        # 并发执行三类分析任务
-        console.print(f"  [cyan]启动 LLM 并发分析 ({llm_workers} 线程)...[/cyan]")
-        with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+        # 并发执行三类分析任务，各自独立捕获异常
+        console.print(f"  [cyan]启动 LLM 并发分析 ({max_workers} 线程)...[/cyan]")
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_summary = executor.submit(analyzer.summarize, summary_chunks)
             future_requirements = executor.submit(analyzer.extract_requirements, chunks)
             future_criteria = executor.submit(analyzer.extract_criteria, chunks)
 
-            summary_results = future_summary.result()
-            requirement_results = future_requirements.result()
-            criteria_results = future_criteria.result()
+            # 独立捕获每个 future 的异常
+            try:
+                summary_results = future_summary.result()
+            except Exception as e:
+                logger.warning(f"摘要分析失败: {e}")
+                summary_results = []
+
+            try:
+                requirement_results = future_requirements.result()
+            except Exception as e:
+                logger.warning(f"需求提取失败: {e}")
+                requirement_results = []
+
+            try:
+                criteria_results = future_criteria.result()
+            except Exception as e:
+                logger.warning(f"评分标准提取失败: {e}")
+                criteria_results = []
 
         console.print(f"  摘要: {sum(1 for r in summary_results if r.success)} 条")
         console.print(f"  需求: {sum(1 for r in requirement_results if r.success)} 条")
         console.print(f"  评分标准: {sum(1 for r in criteria_results if r.success)} 条")
 
-    # Step 4: 生成报告
-    console.print("\n[bold]Step 4/4: 生成报告[/bold]")
+    return summary_results, requirement_results, criteria_results
+
+
+def _generate_report(pdf_path: str, pdf_doc, summary_results, requirement_results, criteria_results, output_format: str):
+    """生成分析报告
+
+    Args:
+        pdf_path: PDF 文件路径
+        pdf_doc: PDF 文档对象
+        summary_results: 摘要分析结果
+        requirement_results: 需求提取结果
+        criteria_results: 评分标准提取结果
+        output_format: 输出格式 (json/markdown/both)
+    """
     from data_processing import ReportGenerator
     generator = ReportGenerator()
     report = generator.generate(
@@ -233,10 +265,50 @@ def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "bot
         md_path = generator.export_markdown(report)
         console.print(f"  Markdown 报告: {md_path}")
 
+
+def analyze_pdf(pdf_path: str, skip_ocr: bool = False, output_format: str = "both", max_workers: int = 4) -> None:
+    """执行标书分析主流程
+
+    性能优化策略（针对 300+ 页大型 PDF）：
+    - PDF 解析：流式逐页处理，避免一次性加载全部页面到内存
+    - OCR 识别：多线程并发处理（默认 4 线程），显著提升扫描页处理速度
+    - LLM 分析：并发请求（默认 4 线程），平衡速度与限流风险
+    - 内存管理：及时释放 PDF 页面对象和图片数据
+
+    Args:
+        pdf_path: PDF 文件路径
+        skip_ocr: 是否跳过 OCR
+        output_format: 输出格式 (json/markdown/both)
+        max_workers: 最大线程数（默认 4），用于 OCR 和 LLM 分析的线程池
+    """
+    settings = get_settings()
+    start_time = time.time()
+
+    console.print(Panel(
+        f"[cyan]标书分析系统 v{settings.app_version}[/cyan]\n"
+        f"文件: {pdf_path}",
+        title="开始分析",
+    ))
+
+    # Step 1: PDF 解析
+    console.print("\n[bold]Step 1/4: PDF 解析[/bold]")
+    pdf_doc = _parse_pdf(pdf_path)
+
+    # Step 2: OCR 处理（多线程并发）
+    _process_ocr(pdf_doc, pdf_path, skip_ocr, max_workers)
+
+    # Step 3: 文本分割与 LLM 分析（并发请求）
+    console.print("\n[bold]Step 3/4: 文本分析[/bold]")
+    summary_results, requirement_results, criteria_results = _analyze_with_llm(pdf_doc, pdf_path, max_workers)
+
+    # Step 4: 生成报告
+    console.print("\n[bold]Step 4/4: 生成报告[/bold]")
+    _generate_report(pdf_path, pdf_doc, summary_results, requirement_results, criteria_results, output_format)
+
     elapsed = time.time() - start_time
     console.print(Panel(
         f"[green]分析完成[/green]\n"
-        f"耗时: {elapsed:.1f} 秒 | 页数: {pdf_doc.total_pages} | 文本块: {len(chunks)}",
+        f"耗时: {elapsed:.1f} 秒 | 页数: {pdf_doc.total_pages} | 文本块: {len(summary_results) + len(requirement_results) + len(criteria_results)}",
         title="完成",
     ))
 
@@ -257,6 +329,10 @@ def main():
         "--format", choices=["json", "markdown", "both"],
         default="both", help="输出格式 (默认: both)",
     )
+    analyze_parser.add_argument(
+        "--max-workers", type=int, default=4,
+        help="最大线程数 (默认: 4)",
+    )
 
     # check 子命令
     subparsers.add_parser("check", help="检查系统状态")
@@ -270,7 +346,7 @@ def main():
     if args.command == "check":
         check_system()
     elif args.command == "analyze":
-        analyze_pdf(args.pdf_path, skip_ocr=args.no_ocr, output_format=args.format)
+        analyze_pdf(args.pdf_path, skip_ocr=args.no_ocr, output_format=args.format, max_workers=args.max_workers)
     else:
         arg_parser.print_help()
 
